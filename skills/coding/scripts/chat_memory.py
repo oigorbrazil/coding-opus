@@ -28,6 +28,55 @@ CONTINUATION_MARKER = re.compile(r"^Coding Opus continuation: ([0-9a-f]{24})\r?$
 CHECKPOINT_FIELDS = ("objective", "attempts", "checks")
 CONVERSATION_POSITIONS = """SELECT min(m.position) AS position FROM messages m
     JOIN sessions s ON s.id=m.session_id WHERE s.agent=? AND s.source_session=? GROUP BY m.event_id"""
+CLAUDE_SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# Claude opens a new session id when a chat runs out of context or is resumed; the app still shows one chat.
+SAME_CHAT_VIA = ("compact", "resume")
+CONTINUED_FROM = re.compile(r"read the full transcript at: [^\n\"]*?(" + CLAUDE_SESSION.pattern + r")\.jsonl")
+ALIASES_TABLE = """CREATE TABLE IF NOT EXISTS source_aliases (
+    agent TEXT NOT NULL, source_session TEXT NOT NULL, canonical TEXT NOT NULL,
+    PRIMARY KEY (agent, source_session))"""
+
+
+def claude_transcript(identity):
+    if not CLAUDE_SESSION.fullmatch(identity):
+        return None
+    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser() / "projects"
+    return next((path for path in root.glob(f"*/{identity}.jsonl") if path.is_file()), None)
+
+
+def claude_ancestors(transcript, own="", lines=200):
+    """Earlier Claude sessions of the same chat, read from the transcript header (compaction or resume)."""
+    found = []
+    try:
+        with Path(transcript).open("rb") as source:
+            for index, line in enumerate(source):
+                if index >= lines:
+                    break
+                if b'"derived-from"' in line:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    entries = record.get("sessions") if isinstance(record, dict) else None
+                    for entry in entries if isinstance(entries, list) else ():
+                        if (isinstance(entry, dict) and entry.get("type") == "claude_code_session"
+                                and entry.get("via") in SAME_CHAT_VIA and isinstance(entry.get("id"), str)):
+                            found.append(entry["id"].lower())
+                elif b"continued from a previous conversation" in line:
+                    found += [match.lower() for match in CONTINUED_FROM.findall(line.decode("utf-8", "replace"))]
+    except OSError:
+        return []
+    return [identity for identity in dict.fromkeys(found)
+            if CLAUDE_SESSION.fullmatch(identity) and identity != own.lower()]
+
+
+def conversation_of(db, agent, source):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_aliases'").fetchone():
+        row = db.execute("SELECT canonical FROM source_aliases WHERE agent=? AND source_session=?",
+                         (agent, source)).fetchone()
+        if row:
+            return row[0]
+    return source
 
 
 def conversation_parts(db, session_id):
@@ -183,9 +232,11 @@ class ChatMemory:
             db.execute("BEGIN IMMEDIATE")
             first_prompt = next((m["content"] for m in messages if m["role"] == "user"), "Conversa")
             fallback_title = CONTINUATION_MARKER.sub("", first_prompt, count=1).lstrip()
+            # The id stays tied to the agent's own session; the column groups the parts of one chat.
             db.execute("""INSERT OR IGNORE INTO sessions
                 (id, agent, source_session, project, title, created, updated) VALUES (?,?,?,?,?,?,?)""",
-                (session_id, agent, source_session, project, title or fallback_title[:100].replace("\n", " "), stamp, stamp))
+                (session_id, agent, conversation_of(db, agent, source_session), project,
+                 title or fallback_title[:100].replace("\n", " "), stamp, stamp))
             inserted = False
             for message in messages:
                 if message["role"] not in ("user", "assistant") or not isinstance(message["content"], str):
@@ -284,6 +335,52 @@ class ChatMemory:
                 (summary, next_step, state, stamp, parent, parent, session_id))
             self.render(db, session_id)
 
+    def knows(self, agent, source):
+        with self.connect() as db:
+            return conversation_of(db, agent, source) != source or db.execute(
+                "SELECT 1 FROM sessions WHERE agent=? AND source_session=? LIMIT 1", (agent, source)).fetchone() is not None
+
+    def join(self, agent, source, earlier):
+        """Moves the conversations of `earlier` sessions into `source`'s, the newest part of the same chat."""
+        joined = 0
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(ALIASES_TABLE)
+            source = conversation_of(db, agent, source)
+            titles = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_titles'").fetchone()
+            for identity in earlier:
+                group = conversation_of(db, agent, identity)
+                if group == source:
+                    continue
+                moved = [row["id"] for row in db.execute(
+                    "SELECT id FROM sessions WHERE agent=? AND source_session=?", (agent, group))]
+                db.execute("UPDATE sessions SET source_session=? WHERE agent=? AND source_session=?", (source, agent, group))
+                db.execute("UPDATE source_aliases SET canonical=? WHERE agent=? AND canonical=?", (source, agent, group))
+                db.executemany("INSERT OR REPLACE INTO source_aliases (agent,source_session,canonical) VALUES (?,?,?)",
+                               [(agent, name, source) for name in dict.fromkeys((group, identity))])
+                if titles:
+                    # A name given to the newest part wins; an older one carries over only when there is none.
+                    db.execute("""UPDATE OR IGNORE conversation_titles SET source_session=?
+                        WHERE agent=? AND source_session=?""", (source, agent, group))
+                    db.execute("DELETE FROM conversation_titles WHERE agent=? AND source_session=?", (agent, group))
+                for session_id in moved:
+                    self.render(db, session_id)
+                joined += bool(moved)
+        return joined
+
+    def join_claude_continuations(self):
+        """Joins Claude chats already split by compaction or resume, reading each transcript header."""
+        with self.connect() as db:
+            heads = [row[0] for row in db.execute("""SELECT source_session FROM sessions WHERE agent='claude'
+                GROUP BY source_session ORDER BY max(created)""")]
+        joined = 0
+        for head in heads:
+            transcript = claude_transcript(head)
+            earlier = claude_ancestors(transcript, head) if transcript else []
+            if earlier:
+                joined += self.join("claude", head, earlier)
+        return joined
+
     def mark_interrupted(self, session_id):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -340,6 +437,8 @@ class ChatMemory:
                     db.execute(f"DELETE FROM checkpoints WHERE session_id IN ({selection})", scope)
                 if "conversation_titles" in tables:
                     db.execute("DELETE FROM conversation_titles WHERE agent=? AND source_session=?", scope)
+                if "source_aliases" in tables:
+                    db.execute("DELETE FROM source_aliases WHERE agent=? AND canonical=?", scope)
                 db.execute(f"UPDATE sessions SET parent='' WHERE parent IN ({selection})", scope)
                 db.execute(f"DELETE FROM messages WHERE session_id IN ({selection})", scope)
                 db.execute("DELETE FROM sessions WHERE agent=? AND source_session=?", scope)
@@ -395,6 +494,10 @@ def capture_hook(memory, agent, event):
             path = Path(event.get("transcript_path") or "__missing_transcript__").expanduser()
             boundary = str(path.stat().st_size) if path.is_file() else uuid.uuid4().hex
             event_id = digest(str(path) + boundary + prompt)
+        if agent == "claude" and event.get("transcript_path") and not memory.knows(agent, str(source)):
+            earlier = claude_ancestors(Path(event["transcript_path"]).expanduser(), str(source))
+            if earlier:
+                memory.join(agent, str(source), earlier)
         session_id = memory.save(agent, str(source), project,
                                  [{"id": str(event_id), "role": "user", "content": prompt}], pending=str(event_id))
         return {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
@@ -464,6 +567,7 @@ def parser():
     imported.add_argument("file")
     imported.add_argument("--format", choices=["claude", "chatgpt", "generic"], required=True)
     imported.add_argument("--project", default="")
+    sub.add_parser("join-continuations", help="Junta chats do Claude divididos ao continuar depois de encher o contexto.")
     hook = sub.add_parser("hook")
     hook.add_argument("--agent", required=True)
     return result
@@ -506,6 +610,8 @@ def main(argv=None):
             output = memory.search(args.query, args.project, max(1, min(args.limit, 20)))
         elif args.command == "read":
             output = memory.read(args.id, max(1, min(args.limit, 100)))
+        elif args.command == "join-continuations":
+            output = {"joined": memory.join_claude_continuations()}
         elif args.command == "import":
             from chat_memory_import import import_chats
             output = import_chats(memory, Path(args.file), args.format, args.project)

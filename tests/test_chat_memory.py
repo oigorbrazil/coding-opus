@@ -12,10 +12,13 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "skills/coding/scripts" if (ROOT / "skills/coding/scripts").is_dir() else ROOT / "coding/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import brain
-from chat_memory import ChatMemory, capture_hook, project_key
+from chat_memory import ChatMemory, capture_hook, claude_ancestors, project_key
 from chat_memory_import import import_chats
 from chat_memory_setup import install
 from knowledge_library import KnowledgeLibrary, conversation, conversation_index
+
+SESSIONS = {"a": "0a0a0a0a-1111-4111-8111-000000000001", "b": "0b0b0b0b-2222-4222-8222-000000000002",
+            "c": "0c0c0c0c-3333-4333-8333-000000000003", "d": "0d0d0d0d-4444-4444-8444-000000000004"}
 
 
 class ChatMemoryTest(unittest.TestCase):
@@ -154,6 +157,68 @@ class ChatMemoryTest(unittest.TestCase):
         self.assertEqual((detail["id"], detail["count"]), (original, 2))
         self.assertEqual([(row["content"], row["project"]) for row in detail["messages"]],
                          [("Primeiro pedido", "/repo"), ("Retomei o projeto", "/repo/src")])
+
+    def claude_transcripts(self, **records):
+        bucket = self.root / "projects" / "C--repo"
+        bucket.mkdir(parents=True, exist_ok=True)
+        for identity, lines in records.items():
+            (bucket / f"{SESSIONS[identity]}.jsonl").write_text(
+                "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        return bucket
+
+    def test_claude_continuations_after_compaction_stay_one_chat(self):
+        a, b, c, d = (SESSIONS[name] for name in "abcd")
+        derived = lambda *entries: {"type": "derived-from", "v": 1, "sessions": [
+            {"type": "claude_code_session", "id": identity, "via": via} for identity, via in entries]}
+        bucket = self.claude_transcripts(
+            a=[{"type": "custom-title", "sessionId": a, "customTitle": "chat 1"}],
+            b=[derived((a, "compact"), (a, "fork"))],
+            c=[{"type": "custom-title", "sessionId": c, "customTitle": "coding opus"},
+               derived((a, "resume"), (b, "compact"))],
+            d=[derived((a, "fork"))])
+        hook = lambda source, name="UserPromptSubmit", **values: capture_hook(self.memory, "claude", {
+            "hook_event_name": name, "session_id": source, "cwd": "/repo",
+            "transcript_path": str(bucket / f"{source}.jsonl"), **values})
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.root)}):
+            # Captured before joining existed: one memory conversation per Claude session.
+            first = self.memory.save("claude", a, "/repo", [{"id": "1", "role": "user", "content": "Primeiro"}])
+            self.memory.rename(first, "Meu chat")
+            self.memory.save("claude", b, "/repo/src", [{"id": "2", "role": "user", "content": "Depois do resumo"}])
+            self.memory.save("claude", d, "/repo", [{"id": "3", "role": "user", "content": "Bifurcado"}])
+            self.assertEqual(conversation_index(self.memory, "", "", 0)["count"], 3)
+            self.assertEqual(self.memory.join_claude_continuations(), 1)
+            self.assertEqual(self.memory.join_claude_continuations(), 0)
+            self.assertEqual(conversation_index(self.memory, "", "", 0)["count"], 2)
+
+            # The next compaction joins as soon as its first prompt arrives; ids stay per session.
+            output = hook(c, prompt="Continue")
+            latest = output["hookSpecificOutput"]["additionalContext"].split("Sessão ")[1].split(".")[0]
+            hook(c, "Stop", last_assistant_message="Feito")
+            hook(a, "Stop", last_assistant_message="Resposta atrasada da sessão antiga")
+            self.assertEqual(self.memory.read(latest)["messages"][-1]["content"], "Feito")
+            result = conversation_index(self.memory, "", "", 0)
+            self.assertEqual(result["count"], 2)
+            joined = next(row for row in result["entries"] if row["id"] == first)
+            self.assertEqual((joined["title"], joined["messages"]), ("Meu chat", 5))
+            detail = conversation(self.memory, latest, 0)
+            self.assertEqual([row["content"] for row in detail["messages"]],
+                             ["Primeiro", "Depois do resumo", "Continue", "Feito",
+                              "Resposta atrasada da sessão antiga"])
+            self.assertIn(f'source_session: "{c}"',
+                          (self.memory.root / "sessions" / first / "context.md").read_text(encoding="utf-8"))
+
+            self.memory.delete_conversation(latest)
+            self.assertEqual(conversation_index(self.memory, "", "", 0)["count"], 1)
+            hook(b, prompt="Ainda aqui")
+            self.assertEqual(conversation_index(self.memory, "", "", 0)["count"], 2)
+
+    def test_continuation_summary_names_the_previous_claude_session(self):
+        a, b = SESSIONS["a"], SESSIONS["b"]
+        summary = ("This session is being continued from a previous conversation that ran out of context.\n"
+                   f"read the full transcript at: C:\\Users\\Ana\\.claude\\projects\\C--repo\\{a}.jsonl\n")
+        bucket = self.claude_transcripts(b=[{"type": "user", "message": {"role": "user", "content": summary}}])
+        self.assertEqual(claude_ancestors(bucket / f"{b}.jsonl", b), [a])
+        self.assertEqual(claude_ancestors(bucket / "missing.jsonl", b), [])
 
     def test_rename_applies_to_the_chat_and_can_restore_the_updated_native_title(self):
         source_id = "fad6f65b-5244-4bdf-b36b-0f4fa2d731e9"

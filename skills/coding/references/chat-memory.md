@@ -47,6 +47,12 @@ um ID, não duplique o registro. `--event-id <id-do-turno>` torna retries idempo
 Pedidos distintos com texto igual continuam distintos. No Claude sem ID do turno, a posição
 do transcript distingue submissões e deduplica retries na mesma posição.
 
+Quando um chat do Claude enche o contexto ou é retomado, o app continua no mesmo chat com um
+novo ID de sessão. O hook lê o cabeçalho `derived-from` do transcript, ou o resumo de continuação,
+e junta a sessão nova à mesma conversa. Cada parte conserva seu ID de memória, e bifurcações
+(`fork`) continuam separadas. Para juntar chats divididos antes dessa versão, rode
+`python scripts/chat_memory.py join-continuations`.
+
 Antes da resposta final e nos marcos de tarefas longas, salve objetivo, andamento, arquivos e
 branch quando relevantes, verificações, pendências e próximo passo. Distinga proposta, tentativa
 e resultado observado. Não inclua credenciais. Prefira arquivo para preservar o texto.
